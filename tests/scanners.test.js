@@ -3,8 +3,8 @@ import { vi, describe, it, expect, beforeEach } from "vitest";
 vi.mock("../src/utils/github.js", () => ({
   octokit: {
     rest: {
-      actions: { listWorkflowRunsForRepo: vi.fn() },
-      pulls: { list: vi.fn(), listRequestedReviewers: vi.fn(), listReviews: vi.fn() },
+      actions: { listWorkflowRunsForRepo: vi.fn(), listRepoWorkflows: vi.fn(async () => ({ data: { workflows: [] } })) },
+      pulls: { list: vi.fn(), listReviews: vi.fn() },
       dependabot: { listAlertsForRepo: vi.fn() },
       codeScanning: { listAlertsForRepo: vi.fn() },
       secretScanning: { listAlertsForRepo: vi.fn() },
@@ -243,13 +243,9 @@ describe("scanOpenPRs", () => {
           html_url: "https://github.com/user/test-repo/pull/10",
           created_at: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString(),
           draft: false, labels: [{ name: "enhancement" }],
-          mergeable_state: "clean",
+          requested_reviewers: [{ login: "reviewer1" }],
         },
       ],
-    });
-
-    octokit.rest.pulls.listRequestedReviewers.mockResolvedValue({
-      data: { users: [{ login: "reviewer1" }] },
     });
 
     octokit.rest.pulls.listReviews.mockResolvedValue({
@@ -347,5 +343,84 @@ describe("scanExpiredTokens", () => {
     const result = await scanExpiredTokens([mockRepo]);
     expect(result.count).toBe(1);
     expect(result.items[0].type).toBe("webhook-failure");
+  });
+});
+
+// ── Coverage ─────────────────────────────────────────────────────
+
+describe("honest results", () => {
+  beforeEach(() => vi.clearAllMocks());
+  const repos = Array.from({ length: 30 }, (_, i) => ({ ...mockRepo, name: `r${i}`, full_name: `user/r${i}` }));
+  const alert = (severity) => ({
+    security_advisory: { severity, summary: severity }, security_vulnerability: { package: { name: "p" } },
+    html_url: "https://x", created_at: new Date().toISOString(),
+  });
+  const off = { status: 404, message: "Secret scanning is disabled on this repository." };
+
+  it("finds a critical alert in the last repo even when earlier repos fill the cap", async () => {
+    octokit.rest.dependabot.listAlertsForRepo.mockImplementation(async ({ repo }) => ({
+      data: repo === "r29" ? [alert("critical")] : Array.from({ length: 10 }, () => alert("low")),
+    }));
+    octokit.rest.codeScanning.listAlertsForRepo.mockRejectedValue(off);
+    octokit.rest.secretScanning.listAlertsForRepo.mockRejectedValue(off);
+
+    const result = await scanSecurityAlerts(repos);
+    expect(result.count).toBe(291);
+    expect(result.items).toHaveLength(100);
+    expect(result.items[0]).toMatchObject({ repo: "user/r29", severity: "critical" });
+  });
+
+  it("does not call a repo clean when the token could not read it", async () => {
+    octokit.rest.dependabot.listAlertsForRepo.mockRejectedValue({ status: 403, message: "Resource not accessible by personal access token" });
+    octokit.rest.codeScanning.listAlertsForRepo.mockRejectedValue(off);
+    octokit.rest.secretScanning.listAlertsForRepo.mockRejectedValue(off);
+
+    const result = await scanSecurityAlerts([mockRepo]);
+    expect(result.summary).toContain("1 of 1 repos could not be fully checked");
+    expect(result.coverage.gaps).toEqual([
+      { check: "Dependabot alerts", reason: "token is not allowed to read this", repos: ["user/test-repo"] },
+    ]);
+  });
+
+  it("says when Dependabot is switched off instead of reporting no alerts", async () => {
+    octokit.rest.dependabot.listAlertsForRepo
+      .mockResolvedValueOnce({ data: [] })
+      .mockRejectedValueOnce({ status: 403, message: "Dependabot alerts are disabled for this repository." });
+    octokit.rest.codeScanning.listAlertsForRepo.mockRejectedValue(off);
+    octokit.rest.secretScanning.listAlertsForRepo.mockRejectedValue(off);
+
+    const result = await scanSecurityAlerts(repos.slice(0, 2));
+    expect(result.coverage.gaps).toEqual([]);
+    expect(result.summary).toContain("switched off on 1 of 2 repos");
+  });
+
+  it("reports code scanning errors, which use their own severity words", async () => {
+    octokit.rest.dependabot.listAlertsForRepo.mockResolvedValue({ data: [] });
+    octokit.rest.codeScanning.listAlertsForRepo.mockResolvedValue({ data: [{ rule: { severity: "error", description: "SQL injection" } }] });
+    octokit.rest.secretScanning.listAlertsForRepo.mockRejectedValue(off);
+    const result = await scanSecurityAlerts([mockRepo]);
+    expect(result.items[0]).toMatchObject({ severity: "high", title: "SQL injection" });
+  });
+
+  it("follows page and cursor links", async () => {
+    const issue = (number) => ({ number, title: "t", user: { login: "u" }, created_at: new Date().toISOString(), labels: [], assignees: [] });
+    octokit.rest.issues.listForRepo
+      .mockResolvedValueOnce({ data: [issue(1)], headers: { link: '<https://api.github.com/x?per_page=100&after=abc>; rel="next"' } })
+      .mockResolvedValueOnce({ data: [issue(2)], headers: {} });
+    const result = await scanOpenIssues([mockRepo]);
+    expect(result.count).toBe(2);
+    expect(octokit.rest.issues.listForRepo.mock.calls[1][0].after).toBe("abc");
+  });
+
+  it("drops a failure that a later run fixed, and reports schedules GitHub switched off", async () => {
+    const run = (conclusion, minutesAgo) => ({
+      workflow_id: 1, name: "CI", head_branch: "main", conclusion, created_at: new Date(Date.now() - minutesAgo * 60000).toISOString(),
+    });
+    octokit.rest.actions.listWorkflowRunsForRepo.mockResolvedValue({ data: { workflow_runs: [run("success", 1), run("failure", 60)] } });
+    octokit.rest.actions.listRepoWorkflows.mockResolvedValueOnce({
+      data: { workflows: [{ name: "Nightly", state: "disabled_inactivity", path: ".github/workflows/nightly.yml" }] },
+    });
+    const result = await scanFailedBuilds([mockRepo]);
+    expect(result.items.map((i) => [i.workflow, i.conclusion])).toEqual([["Nightly", "switched off"]]);
   });
 });

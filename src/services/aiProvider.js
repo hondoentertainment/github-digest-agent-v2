@@ -6,9 +6,9 @@ dotenv.config();
 const PROVIDERS = ["claude", "openai", "gemini"];
 
 const DEFAULT_MODELS = {
-  claude: "claude-sonnet-4-20250514",
-  openai: "gpt-4o",
-  gemini: "gemini-2.0-flash",
+  claude: "claude-sonnet-5-6",
+  openai: "gpt-6-luna",
+  gemini: "gemini-3.8-flash",
 };
 
 /** @type {string} */
@@ -26,9 +26,17 @@ function effectiveProvider() {
   return normalizeProviderId(runtimeProvider) || "claude";
 }
 
+const KEY_NAMES = { claude: "ANTHROPIC_API_KEY", openai: "OPENAI_API_KEY", gemini: "GEMINI_API_KEY" };
+
+/** Whether the selected provider has an API key. */
+export function isProviderConfigured() {
+  return Boolean(process.env[KEY_NAMES[effectiveProvider()]]?.trim());
+}
+
 function modelFor(provider) {
   const fromEnv = process.env.AI_MODEL?.trim();
-  if (fromEnv) {
+  // AI_MODEL belongs to AI_PROVIDER. After switching provider in the dashboard, use that provider's default.
+  if (fromEnv && provider === (normalizeProviderId(process.env.AI_PROVIDER) || "claude")) {
     return fromEnv;
   }
   return DEFAULT_MODELS[provider] ?? DEFAULT_MODELS.claude;
@@ -114,6 +122,9 @@ async function completeClaude({ prompt, maxTokens, systemPrompt, model }) {
     ...(systemPrompt ? { system: systemPrompt } : {}),
     messages: [{ role: "user", content: prompt }],
   });
+  if (message.stop_reason !== "end_turn") {
+    throw new Error(`Claude stopped early (${message.stop_reason})`);
+  }
   return extractClaudeText(message);
 }
 
@@ -134,7 +145,7 @@ async function completeOpenAI({ prompt, maxTokens, systemPrompt, model }) {
     body: JSON.stringify({
       model,
       messages,
-      max_tokens: maxTokens,
+      max_completion_tokens: maxTokens,
     }),
   });
 
@@ -152,9 +163,7 @@ async function completeOpenAI({ prompt, maxTokens, systemPrompt, model }) {
 
 async function completeGemini({ prompt, maxTokens, systemPrompt, model }) {
   const apiKey = requireKey("gemini", "GEMINI_API_KEY", process.env.GEMINI_API_KEY);
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
-  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
   /** @type {Record<string, unknown>} */
   const body = {
@@ -169,7 +178,7 @@ async function completeGemini({ prompt, maxTokens, systemPrompt, model }) {
 
   const res = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
     body: JSON.stringify(body),
   });
 
@@ -178,8 +187,8 @@ async function completeGemini({ prompt, maxTokens, systemPrompt, model }) {
     const msg = data?.error?.message || res.statusText || `HTTP ${res.status}`;
     throw new Error(`Gemini API error: ${msg}`);
   }
-  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (typeof text !== "string") {
+  const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("");
+  if (!text) {
     throw new Error("Gemini API returned no text in candidates[0].content.parts[0]");
   }
   return text;
@@ -194,7 +203,6 @@ export async function createCompletion({
   maxTokens = 2000,
   systemPrompt = "",
 }) {
-  try {
     const provider = effectiveProvider();
     const model = modelFor(provider);
 
@@ -227,8 +235,4 @@ export async function createCompletion({
       default:
         throw new Error(`Unsupported provider: ${provider}`);
     }
-  } catch (err) {
-    console.error("createCompletion failed:", err);
-    throw err;
-  }
 }

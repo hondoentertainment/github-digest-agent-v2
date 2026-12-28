@@ -2,7 +2,7 @@ import cron from "node-cron";
 import dotenv from "dotenv";
 dotenv.config();
 
-import { runDigest } from "./index.js";
+import { runScan, deliverDigest } from "./index.js";
 import { withScanLock } from "./utils/scanLock.js";
 import { saveScan } from "./utils/storage.js";
 
@@ -14,9 +14,12 @@ console.log(`⏰ Digest cron scheduled: ${schedule}`);
 
 async function scheduledDigest() {
   try {
-    // runDigest() already calls sendNotifications() internally
-    const result = await withScanLock(() => runDigest());
-    saveScan(result);
+    await withScanLock(async () => {
+      const scan = await runScan();
+      // Save before sending, so a mail problem never loses the scan.
+      saveScan(scan);
+      await deliverDigest(scan);
+    });
   } catch (err) {
     if (err.status === 409) {
       console.warn("⏭️ Skipping scheduled digest — scan already in progress");

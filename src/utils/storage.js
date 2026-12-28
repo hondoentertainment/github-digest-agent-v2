@@ -1,16 +1,7 @@
 import fs from "fs";
 import path from "path";
-import { fileURLToPath } from "url";
+import { resolveDataDir } from "./dataDir.js";
 import { atomicWriteJson } from "./atomicWrite.js";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
-function resolveDataDir() {
-  const fromEnv = process.env.DATA_DIR?.trim();
-  if (fromEnv) return path.resolve(fromEnv);
-  if (process.env.VERCEL) return path.join("/tmp", "github-digest-data");
-  return path.join(__dirname, "../../data");
-}
 
 const DATA_DIR = resolveDataDir();
 const SCANS_DIR = path.join(DATA_DIR, "scans");
@@ -87,6 +78,7 @@ export function getLatestHistoryId() {
 }
 
 export function getScan(id) {
+  if (!/^[a-z0-9]+$/i.test(String(id))) return null;
   ensureDataDir();
   const filePath = path.join(SCANS_DIR, `${id}.json`);
   if (!fs.existsSync(filePath)) return null;

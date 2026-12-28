@@ -5,6 +5,9 @@ on:
     - cron: "0 14 * * *" # 7 AM PT
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   digest:
     runs-on: ubuntu-latest
@@ -24,28 +27,21 @@ jobs:
           DIGEST_GITHUB_TOKEN: ${{ secrets.DIGEST_GITHUB_TOKEN }}
         run: |
           if [ -z "$DIGEST_GITHUB_TOKEN" ]; then
-            echo "::error::DIGEST_GITHUB_TOKEN is not set. Add a GitHub PAT (repo, read:org) under Settings → Secrets → Actions."
+            echo "::error::DIGEST_GITHUB_TOKEN is not set. Add a GitHub PAT (repo, read:org, security_events) under Settings → Secrets → Actions."
             exit 1
           fi
           echo "DIGEST_GITHUB_TOKEN is present."
 
-      - name: Scan repositories
-        run: npm run scan:repos
+      - name: Scan and send the digest
+        run: npm run digest
         env:
           GITHUB_TOKEN: ${{ secrets.DIGEST_GITHUB_TOKEN }}
-
-      - name: Send AI digest email
-        env:
-          GITHUB_TOKEN: ${{ secrets.DIGEST_GITHUB_TOKEN }}
+          # Optional: without a key, fixed rules write the summary.
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           SMTP_HOST: smtp.gmail.com
           SMTP_PORT: "587"
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
-        run: |
-          if [ -z "$ANTHROPIC_API_KEY" ] || [ -z "$SMTP_USER" ] || [ -z "$SMTP_PASS" ] || [ -z "$EMAIL_TO" ]; then
-            echo "::warning::Repository scan completed. Email digest skipped — add ANTHROPIC_API_KEY, SMTP_USER, SMTP_PASS, and EMAIL_TO to enable outbound mail."
-            exit 0
-          fi
-          node -e "import('./src/index.js').then(m => m.runDigest())"
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}

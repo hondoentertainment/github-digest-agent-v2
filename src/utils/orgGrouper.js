@@ -9,7 +9,7 @@ function ownerFromRepo(repo) {
   const trimmed = repo.trim();
   if (!trimmed) return null;
   const slash = trimmed.indexOf("/");
-  if (slash === -1) return trimmed;
+  if (slash === -1) return trimmed === "ACCOUNT-LEVEL" ? null : trimmed;
   const owner = trimmed.slice(0, slash).trim();
   return owner || null;
 }

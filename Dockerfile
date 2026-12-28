@@ -7,6 +7,9 @@ RUN npm ci --omit=dev
 
 COPY . .
 
+# Reachable from outside the container, so a DASHBOARD_PASSWORD is required.
+ENV HOST=0.0.0.0
+
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

@@ -3,7 +3,10 @@ import { withRetry } from "./retry.js";
 import dotenv from "dotenv";
 dotenv.config();
 
-const octokit = new Octokit({ auth: process.env.GITHUB_TOKEN });
+const octokit = new Octokit({
+  auth: process.env.GITHUB_TOKEN,
+  ...(process.env.GITHUB_API_URL ? { baseUrl: process.env.GITHUB_API_URL.replace(/\/$/, "") } : {}),
+});
 
 // --- Rate Limit Tracking ---
 let rateLimitInfo = { limit: 0, remaining: 0, used: 0, reset: 0, resetAt: null };

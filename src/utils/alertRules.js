@@ -1,11 +1,10 @@
 import fs from "fs";
 import path from "path";
-import { fileURLToPath } from "url";
+import { dataPath } from "./dataDir.js";
 import { atomicWriteJson } from "./atomicWrite.js";
 import { evaluateTotalItemsSpikeFromHistory } from "./anomalyDetection.js";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CONFIG_FILE = path.join(__dirname, "../../data/config.json");
+const CONFIG_FILE = dataPath("config.json");
 
 const DEFAULT_RULES = {
   securityCountGt: null,

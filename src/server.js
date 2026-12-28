@@ -18,7 +18,17 @@ import {
   writeScanPayload,
   getLatestHistoryId,
 } from "./utils/storage.js";
-import { authMiddleware, isAuthEnabled, signSessionToken } from "./middleware/auth.js";
+import {
+  authMiddleware,
+  isAuthEnabled,
+  signSessionToken,
+  isLocked,
+  isTrustedOrigin,
+  isDashboardPassword,
+  originGuard,
+  getListenHost,
+  LOCKED_MESSAGE,
+} from "./middleware/auth.js";
 import { verifySessionToken } from "./services/jwtTokens.js";
 import { rateLimit } from "./middleware/rateLimit.js";
 import { securityHeaders } from "./middleware/securityHeaders.js";
@@ -75,12 +85,44 @@ const PORT = process.env.PORT || 3000;
 
 let latestScan = getLatestScan();
 let latestSummary = null;
+/** @type {Promise<object> | null} */
+let summaryInFlight = null;
 let latestDiff = null;
+
+/** Make a finished scan the current one. Anything derived from the old scan is dropped. */
+function adoptScan(scan) {
+  const previous = latestScan;
+  latestScan = scan;
+  saveScan(scan);
+  invalidateTrendCache();
+  latestDiff = previous ? diffScans(scan, previous) : null;
+  latestSummary = null;
+  summaryInFlight = null;
+}
+
+/** One AI call per scan, however many requests ask for the summary at once. */
+function getSummary() {
+  if (latestSummary) return Promise.resolve(latestSummary);
+  if (!summaryInFlight) {
+    const scan = latestScan;
+    summaryInFlight = generateDashboardSummary(scan)
+      .then((summary) => {
+        if (scan === latestScan) latestSummary = summary;
+        return summary;
+      })
+      .finally(() => {
+        if (scan === latestScan) summaryInFlight = null;
+      });
+  }
+  return summaryInFlight;
+}
 
 if (latestScan) {
   const prev = getPreviousScan();
   if (prev) latestDiff = diffScans(latestScan, prev);
 }
+
+if (process.env.VERCEL) app.set("trust proxy", 1);
 
 app.use(securityHeaders());
 app.use(requestLogger());
@@ -111,11 +153,7 @@ app.post("/api/webhooks/github", express.raw({ type: "application/json", limit: 
   res.json({ status: "ok", action: "scan_triggered", trigger: parsed.trigger });
 
   try {
-    const previousScan = latestScan;
-    latestScan = await withScanLock(() => runScan());
-    saveScan(latestScan);
-    invalidateTrendCache();
-    latestDiff = previousScan ? diffScans(latestScan, previousScan) : null;
+    adoptScan(await withScanLock(() => runScan()));
     incScanCompleted();
     console.log(`🪝 Webhook-triggered scan complete: ${parsed.trigger}`);
   } catch (err) {
@@ -142,11 +180,15 @@ app.get("/metrics", (req, res) => {
 
 app.get("/api/auth", (req, res) => {
   res.json({
+    locked: isLocked(),
+    ...(isLocked() ? { message: LOCKED_MESSAGE } : {}),
     enabled: isAuthEnabled(),
     hasUsers: hasUsers(),
     tokenAuth: true,
   });
 });
+
+app.use("/api", originGuard);
 
 app.post("/api/login", rateLimit({ windowMs: 15 * 60 * 1000, max: 10 }), async (req, res) => {
   const parsed = safeParseBody(loginSchema, req.body);
@@ -175,8 +217,7 @@ app.post("/api/login", rateLimit({ windowMs: 15 * 60 * 1000, max: 10 }), async (
     });
   }
 
-  const envPw = process.env.DASHBOARD_PASSWORD;
-  if (password != null && envPw && password === envPw) {
+  if (isDashboardPassword(password)) {
     const token = signSessionToken({ sub: "env", role: "admin", username: null });
     if (!token) {
       return res.status(500).json({ status: "error", message: "JWT signing failed." });
@@ -205,10 +246,9 @@ app.get("/api/status", (req, res) => {
 
 app.use("/api", authMiddleware);
 
+const writeLimit = rateLimit({ windowMs: 60 * 1000, max: parseInt(process.env.API_WRITE_RATE_LIMIT || "120", 10) });
 app.use("/api", (req, res, next) => {
-  if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method)) {
-    return rateLimit({ windowMs: 60 * 1000, max: parseInt(process.env.API_WRITE_RATE_LIMIT || "120", 10) })(req, res, next);
-  }
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method)) return writeLimit(req, res, next);
   next();
 });
 
@@ -254,19 +294,10 @@ app.get("/api/scan", (req, res) => {
 
 app.post("/api/scan", requireAdmin, async (req, res) => {
   try {
-    const previousScan = latestScan;
-    latestScan = await withScanLock(() => runScan());
-    saveScan(latestScan);
-    invalidateTrendCache();
-    latestDiff = previousScan ? diffScans(latestScan, previousScan) : null;
+    adoptScan(await withScanLock(() => runScan()));
     incScanCompleted();
 
     appendAudit({ action: "scan.completed", actor: req.auth?.sub ?? "unknown", detail: { totalItems: latestScan.meta?.totalItems } });
-
-    latestSummary = null;
-    generateDashboardSummary(latestScan)
-      .then((summary) => { latestSummary = summary; })
-      .catch((err) => { console.error("AI summary failed:", err.message); });
 
     res.json({ status: "ok", data: latestScan, diff: latestDiff });
   } catch (err) {
@@ -284,15 +315,10 @@ app.get("/api/summary", async (req, res) => {
     return res.json({ status: "no_data", message: "Run a scan first." });
   }
   const viewScan = filterScanForRequest(latestScan, req);
-  const teamScoped = getVisibleOrgsForRequest(req);
-  if (!teamScoped && latestSummary) {
-    return res.json({ status: "ok", data: latestSummary });
-  }
   try {
-    const summary = await generateDashboardSummary(viewScan);
-    if (!teamScoped) {
-      latestSummary = summary;
-    }
+    const summary = getVisibleOrgsForRequest(req)
+      ? await generateDashboardSummary(viewScan)
+      : await getSummary();
     res.json({ status: "ok", data: summary });
   } catch (err) {
     res.status(500).json({ status: "error", message: err.message });
@@ -301,14 +327,11 @@ app.get("/api/summary", async (req, res) => {
 
 app.post("/api/digest", requireAdmin, async (req, res) => {
   try {
-    const previousScan = latestScan;
-    latestScan = await withScanLock(() => runDigest());
-    saveScan(latestScan);
-    invalidateTrendCache();
-    latestDiff = previousScan ? diffScans(latestScan, previousScan) : null;
+    const { scan, delivery } = await withScanLock(() => runDigest());
+    adoptScan(scan);
     incDigestSent();
     appendAudit({ action: "digest.sent", actor: req.auth?.sub ?? "unknown" });
-    res.json({ status: "ok", message: "Digest sent!", data: latestScan, diff: latestDiff });
+    res.json({ status: "ok", message: "Digest sent!", delivery, data: latestScan, diff: latestDiff });
   } catch (err) {
     const status = err.status || 500;
     if (status !== 409) console.error("❌ Digest failed:", err);
@@ -327,7 +350,7 @@ app.get("/api/history/:id", (req, res) => {
   if (!scan) {
     return res.status(404).json({ status: "error", message: "Scan not found." });
   }
-  res.json({ status: "ok", data: scan });
+  res.json({ status: "ok", data: filterScanForRequest(scan, req) });
 });
 
 app.get("/api/config/scanners", (req, res) => {
@@ -632,13 +655,21 @@ app.get("/api/export/csv", (req, res) => {
 app.delete("/api/branches/:owner/:repo/:branch", requireAdmin, async (req, res) => {
   const { owner, repo, branch } = req.params;
   try {
+    const { data: openPrs } = await octokit.rest.pulls.list({ owner, repo, state: "open", head: `${owner}:${branch}`, per_page: 1 });
+    if (openPrs.length) {
+      return res.status(409).json({
+        status: "error",
+        message: `Not deleted: '${branch}' still has an open pull request (#${openPrs[0].number}).`,
+      });
+    }
+
     await octokit.rest.git.deleteRef({ owner, repo, ref: `heads/${branch}` });
 
     if (latestScan?.branches?.items) {
       latestScan.branches.items = latestScan.branches.items.filter(
         (b) => !(b.repo === `${owner}/${repo}` && b.branch === branch)
       );
-      latestScan.branches.count = latestScan.branches.items.length;
+      latestScan.branches.count = Math.max(0, (latestScan.branches.count ?? 1) - 1);
       latestScan.meta.totalItems = Math.max(
         0,
         (latestScan.meta.totalItems ?? 0) - 1
@@ -681,10 +712,7 @@ const WS_AUTH_TIMEOUT_MS = Math.min(
 function wsTokenAllowed(token) {
   const t = typeof token === "string" ? token.trim() : "";
   if (!t) return false;
-  const envPw = process.env.DASHBOARD_PASSWORD?.trim();
-  const jwtOk = verifySessionToken(t);
-  const legacyOk = Boolean(envPw && t === envPw);
-  return Boolean(jwtOk || legacyOk);
+  return Boolean(verifySessionToken(t)) || isDashboardPassword(t);
 }
 
 /**
@@ -721,7 +749,7 @@ server.on("upgrade", (req, socket, head) => {
   try {
     const host = req.headers.host || "localhost";
     const url = new URL(req.url || "/", `http://${host}`);
-    if (url.pathname !== "/ws/scan") {
+    if (url.pathname !== "/ws/scan" || isLocked() || !isTrustedOrigin(req)) {
       socket.destroy();
       return;
     }
@@ -775,10 +803,10 @@ server.on("upgrade", (req, socket, head) => {
 });
 
 if (process.env.NODE_ENV !== "test" && !process.env.VERCEL) {
-  server.listen(PORT, () => {
+  server.listen(PORT, getListenHost(), () => {
     console.log(`\n🌐 GitHub Digest Dashboard running at http://localhost:${PORT}`);
     console.log(`🔌 Scan WebSocket: ws://localhost:${PORT}/ws/scan`);
-    console.log(`🔒 Authentication: ${isAuthEnabled() ? "ENABLED" : "disabled"}`);
+    console.log(`🔒 Authentication: ${isLocked() ? `LOCKED. ${LOCKED_MESSAGE}` : isAuthEnabled() ? "ENABLED" : "off (this machine only)"}`);
     console.log(`🤖 AI Provider: ${getProviderName()}`);
     console.log(`🔍 Scanners: ${getEnabledScanners().join(", ")}`);
     console.log(`🪝 Webhooks: ${getWebhookSecret() ? "ENABLED" : "disabled"}`);

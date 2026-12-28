@@ -15,7 +15,7 @@ vi.mock("../src/services/dashboardSummary.js", () => ({
 }));
 
 vi.mock("../src/utils/github.js", () => ({
-  octokit: { rest: { git: { deleteRef: vi.fn() } } },
+  octokit: { rest: { git: { deleteRef: vi.fn() }, pulls: { list: vi.fn(async () => ({ data: [] })) } } },
   getRateLimitInfo: vi.fn(() => ({ limit: 5000, remaining: 4800, used: 200, reset: 0, resetAt: null })),
 }));
 
@@ -36,6 +36,12 @@ vi.mock("../src/middleware/auth.js", () => ({
   }),
   isAuthEnabled: vi.fn(() => false),
   signSessionToken: vi.fn(() => "test.jwt.token"),
+  isLocked: vi.fn(() => false),
+  isTrustedOrigin: vi.fn(() => true),
+  isDashboardPassword: vi.fn(() => false),
+  originGuard: vi.fn((req, res, next) => next()),
+  getListenHost: vi.fn(() => "127.0.0.1"),
+  LOCKED_MESSAGE: "locked",
 }));
 
 vi.mock("../src/middleware/rbac.js", () => ({
@@ -525,6 +531,15 @@ describe("API Routes", () => {
       expect(res.body.status).toBe("ok");
     });
 
+    it("keeps a branch that still has an open pull request", async () => {
+      octokit.rest.git.deleteRef.mockClear();
+      octokit.rest.pulls.list.mockResolvedValueOnce({ data: [{ number: 12 }] });
+      const res = await request(app).delete("/api/branches/user/repo/busy");
+      expect(res.status).toBe(409);
+      expect(res.body.message).toContain("#12");
+      expect(octokit.rest.git.deleteRef).not.toHaveBeenCalled();
+    });
+
     it("returns error on deletion failure", async () => {
       octokit.rest.git.deleteRef.mockRejectedValue({ status: 422, message: "Reference does not exist" });
       const res = await request(app).delete("/api/branches/user/repo/nonexistent");
@@ -536,7 +551,7 @@ describe("API Routes", () => {
 
   describe("POST /api/digest", () => {
     it("runs full digest pipeline and saves", async () => {
-      runDigest.mockResolvedValue(mockScanResult);
+      runDigest.mockResolvedValue({ scan: mockScanResult, delivery: { email: "sent" } });
       const res = await request(app).post("/api/digest");
       expect(res.status).toBe(200);
       expect(res.body.message).toContain("Digest sent");

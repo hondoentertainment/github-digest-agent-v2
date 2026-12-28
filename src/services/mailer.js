@@ -2,7 +2,11 @@ import nodemailer from "nodemailer";
 import dotenv from "dotenv";
 dotenv.config();
 
-export async function sendDigestEmail(htmlContent) {
+export function isEmailConfigured() {
+  return ["SMTP_HOST", "SMTP_USER", "SMTP_PASS", "EMAIL_TO"].every((name) => process.env[name]?.trim());
+}
+
+export async function sendDigestEmail(htmlContent, subject = "GitHub digest") {
   const transporter = nodemailer.createTransport({
     host: process.env.SMTP_HOST,
     port: parseInt(process.env.SMTP_PORT || "587", 10),
@@ -13,16 +17,10 @@ export async function sendDigestEmail(htmlContent) {
     },
   });
 
-  const today = new Date().toLocaleDateString("en-US", {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-  });
-
   const info = await transporter.sendMail({
     from: process.env.EMAIL_FROM || process.env.SMTP_USER,
     to: process.env.EMAIL_TO,
-    subject: `📊 GitHub Digest — ${today}`,
+    subject,
     html: htmlContent,
   });
 

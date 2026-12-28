@@ -2,11 +2,10 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import bcrypt from "bcrypt";
-import { fileURLToPath } from "url";
+import { dataPath } from "./dataDir.js";
 import { atomicWriteJson } from "./atomicWrite.js";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const USERS_FILE = path.join(__dirname, "../../data/users.json");
+const USERS_FILE = dataPath("users.json");
 const BCRYPT_ROUNDS = 12;
 
 function defaultPreferences() {
