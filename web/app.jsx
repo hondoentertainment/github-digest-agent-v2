@@ -1,5 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
+import { filterPlan, openSteps } from '../src/services/fixPlan.js';
+import { FixPlanPanel, PlanCard, useSkips } from './FixPlan.jsx';
 
 // ─── Theme ───────────────────────────────────────────────────
 function getTheme() { return localStorage.getItem('digest_theme') || 'dark'; }
@@ -34,6 +36,8 @@ const api = {
   status: () => jsonFetch('/api/status', { headers: apiHeaders() }),
   getMe: () => jsonFetch('/api/me', { headers: apiHeaders() }),
   getScan: () => jsonFetch('/api/scan', { headers: apiHeaders() }),
+  getPlan: () => jsonFetch('/api/plan', { headers: apiHeaders() }),
+  skipStep: (body) => jsonFetch('/api/plan/skip', { method: 'POST', headers: { ...apiHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   runScan: () => jsonFetch('/api/scan', { method: 'POST', headers: apiHeaders() }),
   getSummary: () => jsonFetch('/api/summary', { headers: apiHeaders() }),
   sendDigest: () => jsonFetch('/api/digest', { method: 'POST', headers: apiHeaders() }),
@@ -76,6 +80,7 @@ const STAT_COLORS = { builds: '#ff2d20', prs: '#58a6ff', security: '#f0c020', to
 const SCANNER_ICONS = { builds: '🔴', prs: '🔀', security: '🛡️', tokens: '🔑', issues: '🐛', branches: '🌿' };
 const TABS = [
   { key: 'overview', label: 'Overview', icon: '◉' },
+  { key: 'plan', label: 'Fix plan', icon: '🧭' },
   { key: 'builds', label: 'Builds', icon: '🔴' },
   { key: 'prs', label: 'PRs', icon: '🔀' },
   { key: 'security', label: 'Security', icon: '🛡️' },
@@ -587,7 +592,7 @@ function RateLimitBar({ info }) {
 }
 
 // ─── Panel: Overview ─────────────────────────────────────────
-function OverviewPanel({ data, summary, summaryLoading, diff }) {
+function OverviewPanel({ data, summary, summaryLoading, diff, skips, onOpenPlan }) {
   const topOfMind = summary?.topOfMind || 'Run a scan to generate AI insights.';
   const actions = summary?.actions || [];
   const unseen = Object.values(data).reduce((n, c) => n + (c?.coverage?.gaps?.length || 0), 0);
@@ -606,6 +611,7 @@ function OverviewPanel({ data, summary, summaryLoading, diff }) {
         <p>{summaryLoading ? <span style={{ color: 'var(--text-dim)' }}>Generating AI summary...</span> : topOfMind}</p>
         {summary?.aiError && <p style={{ fontSize: 12, marginTop: 8 }}>The AI summary failed ({summary.aiError}), so this was written by fixed rules.</p>}
       </div>
+      <PlanCard plan={data.plan} skips={skips} onOpen={onOpenPlan} />
       <div className="actions-title mono">Priority Queue</div>
       {priorityItems.length === 0 && <div style={{ padding: '20px 0', fontSize: 13, color: 'var(--text-dim)' }}>{unseen > 0 ? 'Nothing urgent in what could be checked. Some repos could not be read; open a category for details.' : 'No critical items found.'}</div>}
       {priorityItems.map((item, idx) => (
@@ -637,14 +643,14 @@ function CategoryStatus({ cat }) {
   const notes = coverageNotes(cat);
   return (
     <>
-      {items.length === 0 && <div className="empty"><h3>{cat?.count === 0 ? (cat.summary || 'Nothing found') : 'Nothing to show'}</h3></div>}
+      {items.length === 0 && <div className="empty"><h3>{cat?.count === 0 || cat?.summary?.startsWith('Only the counts') ? (cat.summary || 'Nothing found') : 'Nothing to show'}</h3></div>}
       {notes.length > 0 && (
         <details className="coverage" open={items.length === 0}>
           <summary>What this scan could not see ({notes.length})</summary>
           <ul>{notes.map((n, i) => <li key={i}>{n.text}{n.repos.length > 0 && <span className="coverage-repos"> {n.repos.join(', ')}</span>}</li>)}</ul>
         </details>
       )}
-      {cat?.count > items.length && <p className="cut-note">Showing the {items.length} most important of {cat.count}. Raise "Max items/scanner" in Settings to see more.</p>}
+      {cat?.count > items.length && items.length > 0 && <p className="cut-note">Showing the {items.length} most important of {cat.count}. Raise "Max items/scanner" in Settings to see more.</p>}
     </>
   );
 }
@@ -697,6 +703,7 @@ function App() {
   const [userProfile, setUserProfile] = useState(null);
   const [scanLiveLine, setScanLiveLine] = useState('');
   const exportRef = useRef();
+  const { skips, storageProblem, skip } = useSkips(api, data, setToast);
 
   useOutsideClick(exportRef, () => setExportOpen(false));
 
@@ -856,6 +863,7 @@ function App() {
       total += items.length;
     });
     out.meta = { ...data.meta, totalItems: total };
+    if (data.plan) out.plan = filterPlan(data.plan, r => r.startsWith(orgFilter + '/'));
     return out;
   })() : data;
 
@@ -918,14 +926,15 @@ function App() {
 
       <div className="tabs" role="tablist" aria-label="Dashboard views">
         {TABS.map(tab => {
-          const count = tab.key !== 'overview' && tab.key !== 'history' && tab.key !== 'trends' && tab.key !== 'metrics' && tab.key !== 'compare' ? filteredData[tab.key]?.count : undefined;
+          const count = tab.key === 'plan' ? (filteredData.plan ? openSteps(filteredData.plan, skips).length : undefined) : tab.key !== 'overview' && tab.key !== 'history' && tab.key !== 'trends' && tab.key !== 'metrics' && tab.key !== 'compare' ? filteredData[tab.key]?.count : undefined;
           const d = diff && diff[tab.key];
           return (<button key={tab.key} type="button" id={`tab-${tab.key}`} role="tab" aria-selected={activeTab === tab.key} aria-controls="dashboard-tabpanel" className={`tab${activeTab === tab.key ? ' active' : ''}`} onClick={() => setActiveTab(tab.key)}><span aria-hidden="true">{tab.icon}</span>{tab.label}{count !== undefined && <span className="badge mono">{count}</span>}{d && d.new > 0 && <span className="diff-badge diff-new">+{d.new}</span>}</button>);
         })}
       </div>
 
       <div className="panel" key={activeTab} id="dashboard-tabpanel" role="tabpanel" aria-labelledby={`tab-${activeTab}`}>
-        {activeTab === 'overview' ? <Panel data={filteredData} summary={summary} summaryLoading={summaryLoading} diff={diff} />
+        {activeTab === 'overview' ? <Panel data={filteredData} summary={summary} summaryLoading={summaryLoading} diff={diff} skips={skips} onOpenPlan={() => setActiveTab('plan')} />
+         : activeTab === 'plan' ? <FixPlanPanel plan={filteredData.plan} skips={skips} storageProblem={storageProblem} skip={skip} canSkip={userProfile?.role === 'admin' && !viewingHistorical} onToast={setToast} SevBadge={SevBadge} />
          : activeTab === 'history' ? <Panel onLoadScan={handleLoadHistorical} />
          : activeTab === 'trends' || activeTab === 'metrics' ? <Panel />
          : activeTab === 'compare' ? <ComparePanel onToast={setToast} />

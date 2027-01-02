@@ -26,6 +26,7 @@ export async function scanSecurityAlerts(repos) {
         type: "dependabot",
         severity: a.security_advisory?.severity || "unknown",
         package: a.security_vulnerability?.package?.name || "unknown",
+        ecosystem: a.security_vulnerability?.package?.ecosystem ?? null,
         title: a.security_advisory?.summary || "Vulnerability detected",
         fixedIn: a.security_vulnerability?.first_patched_version?.identifier ?? null,
         manifestPath: a.dependency?.manifest_path ?? null,

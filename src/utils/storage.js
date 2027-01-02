@@ -23,6 +23,18 @@ function isValidScanShape(scan) {
   return typeof scan.meta.lastRun === "string";
 }
 
+/** Drops the oldest entries past the limit, with their files. */
+function trimHistory(history) {
+  for (const removed of history.splice(MAX_HISTORY)) {
+    try {
+      fs.rmSync(path.join(SCANS_DIR, `${removed.id}.json`), { force: true });
+    } catch {
+      /* best effort */
+    }
+  }
+  return history;
+}
+
 export function saveScan(scanResult) {
   if (!isValidScanShape(scanResult)) {
     throw new Error("Invalid scan result shape");
@@ -42,18 +54,31 @@ export function saveScan(scanResult) {
   const history = getHistory();
   history.unshift(entry);
 
-  while (history.length > MAX_HISTORY) {
-    const removed = history.pop();
-    const filePath = path.join(SCANS_DIR, `${removed.id}.json`);
-    try {
-      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-    } catch {
-      /* best effort */
-    }
-  }
-
-  atomicWriteJson(HISTORY_FILE, history);
+  atomicWriteJson(HISTORY_FILE, trimHistory(history));
   return id;
+}
+
+/**
+ * Add scans from shared storage that this machine does not have yet.
+ * @param {object[]} scans
+ * @returns {boolean} whether anything was added
+ */
+export function importScans(scans) {
+  ensureDataDir();
+  const history = getHistory();
+  const known = new Set(history.map((h) => h.timestamp));
+  const fresh = scans.filter((s) => isValidScanShape(s) && Date.parse(s.meta.lastRun) && !known.has(s.meta.lastRun));
+  if (!fresh.length) return false;
+
+  for (const scan of fresh) {
+    const { lastRun, reposScanned, totalItems, elapsed } = scan.meta;
+    const id = `${Date.parse(lastRun).toString(36)}shared`;
+    atomicWriteJson(path.join(SCANS_DIR, `${id}.json`), scan);
+    history.push({ id, timestamp: lastRun, reposScanned, totalItems, elapsed });
+  }
+  history.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+  atomicWriteJson(HISTORY_FILE, trimHistory(history));
+  return true;
 }
 
 /**

@@ -7,6 +7,7 @@
 
 ## Features
 
+- **Fix plan** — groups findings from every repo by what fixes them (see [Fix plan](#fix-plan))
 - **Six scanners** — builds still failing and schedules GitHub switched off, open PRs, security alerts (Dependabot, code scanning, secret scanning), an expiring digest token, idle deploy keys and failing webhooks, open issues and bugs, stale branches
 - **Honest coverage** — every scanner reports what it could not check: repos the token cannot read, and features that are switched off
 - **Summaries** — written by AI when a key is set, and by fixed rules when not
@@ -26,6 +27,24 @@
 - **Multi-user utilities** — user store helpers for future or local multi-tenant setups (`src/utils/users.js`)
 - **PWA** — `manifest.json` and service worker assets for installable/offline-friendly dashboard behavior
 - **AI fix suggestions** — steps for a finding, plus a pull request when the fix is an edit to the affected manifest or workflow file
+
+## Fix plan
+
+With many repos, one old package can raise the same alert in dozens of places. The plan turns the scan into a short list of steps, such as "Update lodash in 14 repos", with the most severe first and the biggest next.
+
+- Each step lists its repos, the version each one needs, and any Dependabot or Renovate pull request that already does it.
+- **Copy as task** gives you text to paste into an issue or a coding assistant.
+- **Skip** hides a step until it becomes more severe.
+- Repos with no push in over a year are listed so you can archive them. The app never archives anything itself.
+- After each scan, the plan and the email say how many findings were cleared. A repo that could not be read does not count as cleared.
+
+Issues, your own pull requests and failing feature branches need their own decision, so they stay in their tabs.
+
+## Keeping history without a disk
+
+Vercel and GitHub Actions start with an empty disk. To keep scans and skipped steps, create a **private** repo and set `STATE_REPO=owner/name` in both places (in Actions, as a secret). The digest token needs write access to that repo's contents. The daily job and the dashboard then share the same history: the latest scan in full, and the counts of up to 90 earlier ones.
+
+Scans name private repos and leaked secret types, so a public `STATE_REPO` is refused.
 
 ## Quick Start
 
@@ -76,6 +95,7 @@ Environment variables (from `.env.example`):
 | `PORT` | HTTP port for the dashboard/API |
 | `HOST` | Address to listen on (default `127.0.0.1`, this machine only). Anything else needs `DASHBOARD_PASSWORD` |
 | `DATA_DIR` | Where scans and settings are stored (default `./data`; `/tmp` on Vercel, which does not persist) |
+| `STATE_REPO` | Optional private repo (`owner/name`) that keeps scans and skipped steps between runs |
 | `CRON_SCHEDULE` | Cron expression for scheduled digests (default `0 7 * * *`) |
 | `EXCLUDE_REPOS` | Comma-separated `owner/repo` entries to skip |
 | `DASHBOARD_PASSWORD` | Protects the dashboard and API. Required on Vercel, in Docker, and whenever `HOST` is not local; without it the API answers 503 |
@@ -147,6 +167,8 @@ When `DASHBOARD_PASSWORD` is set, protected routes require `Authorization: Beare
 | `GET` | `/api/scan` | If password set | Latest scan payload and diff vs previous |
 | `POST` | `/api/scan` | If password set | Run a new scan; updates storage and diff |
 | `GET` | `/api/summary` | If password set | AI-generated dashboard summary (cached after first generation) |
+| `GET` | `/api/plan` | If password set | The fix plan and skipped steps |
+| `POST` | `/api/plan/skip` | If password set | Skip or restore a step (`{ "id": "...", "skipped": true }`) |
 | `POST` | `/api/digest` | If password set | Full pipeline: scan → summary → email/notifications |
 | `GET` | `/api/history` | If password set | List stored scan history metadata |
 | `GET` | `/api/history/:id` | If password set | Single historical scan by id |
@@ -163,6 +185,8 @@ When `DASHBOARD_PASSWORD` is set, protected routes require `Authorization: Beare
 Non-API routes serve static assets from `public/` and fall back to `index.html` for the SPA.
 
 ## Dashboard
+
+![Fix plan with sample data](docs/images/fix-plan.png)
 
 ![Dashboard overview with sample data](docs/images/dashboard.png)
 
@@ -183,7 +207,7 @@ Keep plugins side-effect free at import time; perform network work only inside t
 
 ## Daily digest on GitHub Actions
 
-`.github/workflows/digest.yml` scans and emails once a day. Secrets: `DIGEST_GITHUB_TOKEN` (required), then `SMTP_USER`, `SMTP_PASS` and `EMAIL_TO` for email, or `SLACK_WEBHOOK_URL` / `DISCORD_WEBHOOK_URL`. `ANTHROPIC_API_KEY` is optional.
+`.github/workflows/digest.yml` scans and emails once a day. Secrets: `DIGEST_GITHUB_TOKEN` (required), then `SMTP_USER`, `SMTP_PASS` and `EMAIL_TO` for email, or `SLACK_WEBHOOK_URL` / `DISCORD_WEBHOOK_URL`. `ANTHROPIC_API_KEY` and `STATE_REPO` are optional.
 
 GitHub switches off schedules in public repos after 60 days without activity. The digest warns you from day 45. If it has already stopped, open the workflow under **Actions** and choose **Enable workflow**.
 
@@ -217,6 +241,8 @@ Tests use **Vitest** and **supertest** where HTTP behavior is covered.
 | `tests/scanners.test.js` | Scanner behavior |
 | `tests/services.test.js` | Digest email, priorities, summary, mail |
 | `tests/access.test.js` | Locked without a password, cross-site requests, rate limits |
+| `tests/fixPlan.test.js` | Grouping, ranking, progress and team views of the fix plan |
+| `tests/sharedMemory.test.js` | History in a private repo |
 | `tests/fixer.test.js` | Safe AI file edits and pull requests |
 | `tests/dashboard.test.js` | The shipped page renders and shows gaps |
 

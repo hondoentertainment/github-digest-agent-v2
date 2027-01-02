@@ -195,6 +195,24 @@
     .coverage ul { margin: 8px 0 0 18px; line-height: 1.6; }
     .coverage-repos { overflow-wrap: anywhere; }
     .cut-note { font-size: 13px; color: var(--text-dim); margin-bottom: 12px; }
+    .plan-card { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px 20px; margin-bottom: 24px; font-size: 14px; line-height: 1.5; }
+    .plan-card p { flex: 1 1 280px; color: var(--text-secondary); }
+    .plan-lead { font-size: 18px; font-weight: 600; margin-bottom: 8px; }
+    .plan-progress { font-size: 14px; color: var(--green); margin-bottom: 12px; }
+    .plan-warning { font-size: 13px; color: var(--yellow); margin-bottom: 12px; }
+    .plan-heading { font-size: 16px; margin: 28px 0 6px; }
+    .steps { list-style: none; }
+    .step { padding: 18px 0; border-bottom: 1px solid var(--border); }
+    .step-head { display: flex; align-items: center; gap: 10px; }
+    .step-head h3 { font-size: 15px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .step-advice { font-size: 13px; color: var(--text-dim); line-height: 1.5; margin: 6px 0 10px; }
+    .step-repos { list-style: none; font-size: 13px; }
+    .step-repos li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 3px 0; }
+    .step-note { color: var(--text-dim); font-size: 12px; }
+    .step-note .item-link { font-size: 12px; color: var(--accent); }
+    .step-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .unused li { padding: 7px 0; border-bottom: 1px solid var(--border); }
+    .unused .btn { margin-left: auto; }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 
     @media (max-width: 600px) {

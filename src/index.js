@@ -14,6 +14,10 @@ import { renderDigestEmail, digestSubject } from "./services/digestEmail.js";
 import { scheduleNotice } from "./services/scheduleNotice.js";
 import { sendDigestEmail, isEmailConfigured } from "./services/mailer.js";
 import { sendNotifications, getNotificationChannels } from "./services/notifier.js";
+import { buildFixPlan } from "./services/fixPlan.js";
+import { recordScan } from "./services/sharedMemory.js";
+import { getSkips } from "./utils/planSkips.js";
+import { getRules } from "./utils/scanRules.js";
 import { describeGaps } from "./utils/coverage.js";
 import { isScannerEnabled } from "./utils/scannerConfig.js";
 import { loadPlugins } from "./utils/pluginLoader.js";
@@ -115,7 +119,13 @@ export async function runScan(options) {
     })
   );
 
-  const [builds, prs, security, tokens, issues, branches] = results;
+  // The plan needs every finding, so build it before the display cap is all that is left.
+  const plan = buildFixPlan(
+    Object.fromEntries(SCANNER_REGISTRY.map(({ key }, i) => [key, results[i].found ?? []])),
+    repos,
+    getRules()
+  );
+  const [builds, prs, security, tokens, issues, branches] = results.map(({ found: _found, ...shown }) => shown);
   const scanResults = { builds, prs, security, tokens, issues, branches };
 
   for (const pr of pluginResults) {
@@ -144,6 +154,7 @@ export async function runScan(options) {
       scheduleNotice: scheduleNotice(repos),
     },
     ...scanResults,
+    plan,
   };
 }
 
@@ -151,7 +162,7 @@ export async function runScan(options) {
  * Email and post a finished scan to every channel that is configured.
  * One failing channel does not stop the others; it is reported at the end.
  */
-export async function deliverDigest(scan) {
+export async function deliverDigest(scan, skips = getSkips()) {
   const channels = getNotificationChannels();
   if (!isEmailConfigured() && !channels.slack && !channels.discord) {
     throw new Error("Nowhere to send the digest. Set the SMTP_* and EMAIL_TO variables, or a Slack or Discord webhook.");
@@ -162,7 +173,7 @@ export async function deliverDigest(scan) {
   if (isEmailConfigured()) {
     const summary = await generateDashboardSummary(scan);
     try {
-      await sendDigestEmail(renderDigestEmail(scan, summary), digestSubject(scan));
+      await sendDigestEmail(renderDigestEmail(scan, summary, skips), digestSubject(scan));
       delivery.email = "sent";
     } catch (err) {
       emailError = err;
@@ -176,9 +187,10 @@ export async function deliverDigest(scan) {
   return delivery;
 }
 
-/** Scan, then deliver. */
+/** Scan, save, then deliver. Saving comes first, so a mail problem never loses the scan. */
 export async function runDigest() {
   const scan = await runScan();
+  await recordScan(scan);
   const delivery = await deliverDigest(scan);
   console.log("\n✅ Digest delivered:", JSON.stringify(delivery));
   return { scan, delivery };

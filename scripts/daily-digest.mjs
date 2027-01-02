@@ -6,13 +6,18 @@
 import { runScan, deliverDigest } from "../src/index.js";
 import { isEmailConfigured } from "../src/services/mailer.js";
 import { getNotificationChannels } from "../src/services/notifier.js";
+import { getMemoryProblem, pullMemory, recordScan } from "../src/services/sharedMemory.js";
 import { describeGaps } from "../src/utils/coverage.js";
 
+// Brings back the last scan and skipped steps when STATE_REPO is set.
+await pullMemory();
 const scan = await runScan();
 if (scan.meta.reposScanned === 0) {
   console.log("::error::The token can see no repositories. Check DIGEST_GITHUB_TOKEN.");
   process.exit(1);
 }
+await recordScan(scan);
+if (getMemoryProblem()) console.log(`::warning::History was not saved: ${getMemoryProblem()}`);
 for (const line of describeGaps(scan)) console.log(`::warning::${line}`);
 if (scan.meta.scheduleNotice) console.log(`::warning::${scan.meta.scheduleNotice}`);
 

@@ -3,7 +3,7 @@ import request from "supertest";
 
 vi.mock("../src/index.js", () => ({
   runScan: vi.fn(),
-  runDigest: vi.fn(),
+  deliverDigest: vi.fn(),
 }));
 
 vi.mock("../src/services/dashboardSummary.js", () => ({
@@ -195,7 +195,7 @@ vi.mock("../src/services/aiProvider.js", () => ({
 }));
 
 import app from "../src/server.js";
-import { runScan, runDigest } from "../src/index.js";
+import { runScan, deliverDigest } from "../src/index.js";
 import { octokit } from "../src/utils/github.js";
 import { saveScan, getHistory, getScan } from "../src/utils/storage.js";
 import { setEnabledScanners } from "../src/utils/scannerConfig.js";
@@ -547,11 +547,27 @@ describe("API Routes", () => {
     });
   });
 
+  // --- Fix plan ---
+
+  describe("/api/plan", () => {
+    it("serves the plan of the latest scan, and only skips steps that exist", async () => {
+      const plan = { steps: [{ id: "pat:", kind: "pat", tier: 1, clears: 1, repos: [] }], unused: [], otherRepos: [], scanned: [], grouped: 1, other: 0 };
+      runScan.mockResolvedValue({ ...mockScanResult, plan });
+      await request(app).post("/api/scan");
+      const res = await request(app).get("/api/plan");
+      expect(res.body.data.plan.steps).toHaveLength(1);
+      const missing = await request(app).post("/api/plan/skip").send({ id: "update:nope", skipped: true });
+      expect(missing.status).toBe(404);
+      expect((await request(app).post("/api/plan/skip").send({ id: "pat:" })).status).toBe(400);
+    });
+  });
+
   // --- Digest ---
 
   describe("POST /api/digest", () => {
     it("runs full digest pipeline and saves", async () => {
-      runDigest.mockResolvedValue({ scan: mockScanResult, delivery: { email: "sent" } });
+      runScan.mockResolvedValue(mockScanResult);
+      deliverDigest.mockResolvedValue({ email: "sent" });
       const res = await request(app).post("/api/digest");
       expect(res.status).toBe(200);
       expect(res.body.message).toContain("Digest sent");

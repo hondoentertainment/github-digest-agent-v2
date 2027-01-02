@@ -1,6 +1,6 @@
 # GitHub Digest Agent — Roadmap
 
-## Current State (v3.4)
+## Current State (v3.5)
 
 - 6 parallel scanners: builds, PRs, security, tokens, issues, stale branches
 - Claude-powered email digests and dashboard summaries
@@ -74,6 +74,11 @@
 - [x] Locked by default when reachable by others without a password; WebSocket and API origin checks
 - [x] Digest email with fixed layout, new-in-24-hours markers, and no AI key required
 
+## v3.5 — Shipped
+
+- [x] Fix plan: findings grouped across repos into ranked steps, with skip, copy as task and progress
+- [x] History that survives Vercel and GitHub Actions, in a private repo (`STATE_REPO`)
+
 ## Future
 
-- [ ] Storage that persists on Vercel (scans live in `/tmp` there)
+- [ ] Open the pull requests for a whole step from the dashboard

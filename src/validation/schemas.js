@@ -85,6 +85,11 @@ export const compareReposSchema = z.object({
   repos: z.array(z.string().min(1).max(260)).min(1).max(25),
 });
 
+export const planSkipSchema = z.object({
+  id: z.string().min(1).max(300),
+  skipped: z.boolean(),
+});
+
 export const userScheduleSchema = z.object({
   digestFrequency: z.enum(["off", "daily", "weekly"]),
   digestHourUtc: z.number().int().min(0).max(23).optional(),

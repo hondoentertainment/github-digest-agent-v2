@@ -18,6 +18,7 @@ vi.mock("nodemailer", () => ({
 }));
 
 import { renderDigestEmail, digestSubject } from "../src/services/digestEmail.js";
+import { buildFixPlan } from "../src/services/fixPlan.js";
 import { rankPriorities } from "../src/services/priorities.js";
 import { scheduleNotice } from "../src/services/scheduleNotice.js";
 import { generateDashboardSummary } from "../src/services/dashboardSummary.js";
@@ -63,6 +64,16 @@ describe("renderDigestEmail", () => {
     expect(html).toContain(">New</strong>");
     expect(html).toContain("What this digest could not see");
     expect(html).toContain("a/c");
+  });
+
+  it("leads with the fix plan, without skipped steps, and reports progress", () => {
+    const alert = (repo, pkg) => ({ repo, type: "dependabot", severity: "high", package: pkg, fixedIn: "2.0.0", url: "https://x" });
+    const plan = buildFixPlan({ security: [alert("a/1", "<b>ws</b>"), alert("a/2", "<b>ws</b>"), alert("a/1", "zod")] }, []);
+    plan.progress = { since: "2026-12-27T07:00:00Z", cleared: 4, finished: [] };
+    const html = renderDigestEmail(scan({ plan }), summary, { "update:/zod": { tier: 1 } });
+    expect(html).toContain("Update &lt;b&gt;ws&lt;/b&gt; in 2 repos");
+    expect(html).toContain("4 findings cleared since December 27");
+    expect(html).not.toContain("Update zod");
   });
 
   it("puts the urgent facts in the subject", () => {

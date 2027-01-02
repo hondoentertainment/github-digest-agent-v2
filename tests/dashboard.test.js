@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import fs from "fs";
+import { buildFixPlan } from "../src/services/fixPlan.js";
 import { JSDOM } from "jsdom";
 
 const read = (name) => fs.readFileSync(new URL(`../public/${name}`, import.meta.url), "utf8");
@@ -49,6 +50,30 @@ describe("dashboard page", () => {
     await until(() => page.querySelector('a[href="https://github.com/a/b"]'));
     page.getElementById("tab-security").dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
     await until(() => page.body.textContent.includes("Dependabot alerts: 1 repo not checked"));
+    dom.window.close();
+  });
+
+  it("shows the fix plan and skips a step", async () => {
+    const plan = buildFixPlan(
+      { security: ["a/1", "a/2"].map((repo) => ({ repo, type: "dependabot", severity: "high", package: "ws", fixedIn: "8.1.0", url: `https://github.com/${repo}` })) },
+      []
+    );
+    const cats = Object.fromEntries(["builds", "prs", "security", "tokens", "issues", "branches"].map((k) => [k, empty(k)]));
+    const { dom, page, until } = await open({
+      "/api/auth": { enabled: false },
+      "/api/me": { status: "ok", data: { role: "admin" } },
+      "/api/scan": { status: "ok", data: { meta: { reposScanned: 2, totalItems: 2, elapsed: "1s", lastRun: new Date().toISOString() }, ...cats, plan } },
+      "/api/plan": { status: "ok", data: { skips: {}, storageProblem: null } },
+      "/api/plan/skip": { status: "ok", data: { skips: { [plan.steps[0].id]: { tier: 1 } } } },
+    });
+    const click = (el) => el.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    await until(() => page.getElementById("tab-plan"));
+    click(page.getElementById("tab-plan"));
+    await until(() => page.body.textContent.includes("Update ws in 2 repos"));
+    const button = (text) => [...page.querySelectorAll("button")].find((b) => b.textContent === text);
+    await until(() => button("Skip"));
+    click(button("Skip"));
+    await until(() => page.body.textContent.includes("Skipped steps (1)"));
     dom.window.close();
   });
 

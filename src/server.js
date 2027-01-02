@@ -6,11 +6,13 @@ import { WebSocketServer } from "ws";
 import dotenv from "dotenv";
 dotenv.config();
 
-import { runScan, runDigest } from "./index.js";
+import { runScan, deliverDigest } from "./index.js";
 import { generateDashboardSummary } from "./services/dashboardSummary.js";
+import { getMemoryProblem, pullMemory, recordScan, setSkip } from "./services/sharedMemory.js";
+import { filterPlan, openSteps } from "./services/fixPlan.js";
+import { getSkips } from "./utils/planSkips.js";
 import { octokit, getRateLimitInfo } from "./utils/github.js";
 import {
-  saveScan,
   getLatestScan,
   getPreviousScan,
   getHistory,
@@ -77,6 +79,7 @@ import {
   alertRulesSchema,
   userScheduleSchema,
   compareReposSchema,
+  planSkipSchema,
 } from "./validation/schemas.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -90,14 +93,26 @@ let summaryInFlight = null;
 let latestDiff = null;
 
 /** Make a finished scan the current one. Anything derived from the old scan is dropped. */
-function adoptScan(scan) {
+export async function adoptScan(scan) {
   const previous = latestScan;
+  await recordScan(scan);
+  showScan(scan, previous);
+}
+
+function showScan(scan, previous) {
   latestScan = scan;
-  saveScan(scan);
   invalidateTrendCache();
-  latestDiff = previous ? diffScans(scan, previous) : null;
+  latestDiff = previous?.meta?.countsOnly || !previous ? null : diffScans(scan, previous);
   latestSummary = null;
   summaryInFlight = null;
+}
+
+/** Pick up scans that the daily job or another instance saved to the state repo. */
+async function refreshFromMemory() {
+  if (!(await pullMemory())) return;
+  const newest = getLatestScan();
+  if (newest && newest.meta.lastRun !== latestScan?.meta?.lastRun) showScan(newest, getPreviousScan());
+  else invalidateTrendCache();
 }
 
 /** One AI call per scan, however many requests ask for the summary at once. */
@@ -119,7 +134,7 @@ function getSummary() {
 
 if (latestScan) {
   const prev = getPreviousScan();
-  if (prev) latestDiff = diffScans(latestScan, prev);
+  if (prev && !prev.meta?.countsOnly) latestDiff = diffScans(latestScan, prev);
 }
 
 if (process.env.VERCEL) app.set("trust proxy", 1);
@@ -153,7 +168,7 @@ app.post("/api/webhooks/github", express.raw({ type: "application/json", limit: 
   res.json({ status: "ok", action: "scan_triggered", trigger: parsed.trigger });
 
   try {
-    adoptScan(await withScanLock(() => runScan()));
+    await withScanLock(async () => adoptScan(await runScan()));
     incScanCompleted();
     console.log(`🪝 Webhook-triggered scan complete: ${parsed.trigger}`);
   } catch (err) {
@@ -245,6 +260,9 @@ app.get("/api/status", (req, res) => {
 });
 
 app.use("/api", authMiddleware);
+app.use("/api", (req, res, next) => {
+  refreshFromMemory().then(() => next(), next);
+});
 
 const writeLimit = rateLimit({ windowMs: 60 * 1000, max: parseInt(process.env.API_WRITE_RATE_LIMIT || "120", 10) });
 app.use("/api", (req, res, next) => {
@@ -294,7 +312,7 @@ app.get("/api/scan", (req, res) => {
 
 app.post("/api/scan", requireAdmin, async (req, res) => {
   try {
-    adoptScan(await withScanLock(() => runScan()));
+    await withScanLock(async () => adoptScan(await runScan()));
     incScanCompleted();
 
     appendAudit({ action: "scan.completed", actor: req.auth?.sub ?? "unknown", detail: { totalItems: latestScan.meta?.totalItems } });
@@ -307,6 +325,31 @@ app.post("/api/scan", requireAdmin, async (req, res) => {
       incScanFailed();
     }
     res.status(status).json({ status: status === 409 ? "busy" : "error", message: err.message });
+  }
+});
+
+app.get("/api/plan", (req, res) => {
+  const plan = filterScanForRequest(latestScan, req)?.plan ?? null;
+  // Step ids can name a repo, so send only those that this viewer may see.
+  const visible = new Set([...(plan?.steps ?? []), ...(plan?.unused ?? [])].map((s) => s.id));
+  const skips = Object.fromEntries(Object.entries(getSkips()).filter(([id]) => visible.has(id)));
+  res.json({ status: "ok", data: { plan, skips, open: openSteps(plan, skips).length, storageProblem: getMemoryProblem() } });
+});
+
+app.post("/api/plan/skip", requireAdmin, async (req, res) => {
+  const parsed = safeParseBody(planSkipSchema, req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ status: "error", message: parsed.message });
+  }
+  const { id, skipped } = parsed.data;
+  const entry = [...(latestScan?.plan?.steps ?? []), ...(latestScan?.plan?.unused ?? [])].find((s) => s.id === id);
+  if (!entry) return res.status(404).json({ status: "error", message: "That step is not in the latest scan." });
+  try {
+    const skips = await setSkip({ id, skipped, tier: entry.tier ?? 0 });
+    appendAudit({ action: skipped ? "plan.skipped" : "plan.restored", actor: req.auth?.sub ?? "unknown", detail: { id } });
+    res.json({ status: "ok", data: { skips } });
+  } catch (err) {
+    res.status(502).json({ status: "error", message: err.message });
   }
 });
 
@@ -327,8 +370,10 @@ app.get("/api/summary", async (req, res) => {
 
 app.post("/api/digest", requireAdmin, async (req, res) => {
   try {
-    const { scan, delivery } = await withScanLock(() => runDigest());
-    adoptScan(scan);
+    const delivery = await withScanLock(async () => {
+      await adoptScan(await runScan());
+      return deliverDigest(latestScan);
+    });
     incDigestSent();
     appendAudit({ action: "digest.sent", actor: req.auth?.sub ?? "unknown" });
     res.json({ status: "ok", message: "Digest sent!", delivery, data: latestScan, diff: latestDiff });
@@ -675,6 +720,12 @@ app.delete("/api/branches/:owner/:repo/:branch", requireAdmin, async (req, res) 
         (latestScan.meta.totalItems ?? 0) - 1
       );
       const hid = getLatestHistoryId();
+      const step = latestScan.plan?.steps.find((s) => s.kind === "branches");
+      if (step) {
+        for (const r of step.repos) if (r.repo === `${owner}/${repo}`) r.count--;
+        step.repos = step.repos.filter((r) => r.count > 0);
+        latestScan.plan = filterPlan(latestScan.plan, () => true);
+      }
       if (hid) writeScanPayload(hid, latestScan);
     }
 

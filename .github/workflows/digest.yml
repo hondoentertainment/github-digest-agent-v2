@@ -38,6 +38,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.DIGEST_GITHUB_TOKEN }}
           # Optional: without a key, fixed rules write the summary.
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Optional: a private repo (owner/name) that remembers scans between runs.
+          STATE_REPO: ${{ secrets.STATE_REPO }}
           SMTP_HOST: smtp.gmail.com
           SMTP_PORT: "587"
           SMTP_USER: ${{ secrets.SMTP_USER }}

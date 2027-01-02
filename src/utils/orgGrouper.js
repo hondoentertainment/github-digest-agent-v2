@@ -2,6 +2,8 @@
  * Group and filter scan results by GitHub organization / owner (repo "owner/name").
  */
 
+import { filterPlan } from "../services/fixPlan.js";
+
 const CATEGORY_KEYS = ["builds", "prs", "security", "tokens", "issues", "branches"];
 
 function ownerFromRepo(repo) {
@@ -104,6 +106,7 @@ export function groupByOrg(scanResult, orgFilter = null) {
     totalItems,
     reposScanned: uniqueRepos.size,
   };
+  if (scanResult.plan) out.plan = filterPlan(scanResult.plan, (repo) => repoStartsWithOrgPrefix(repo, orgStr));
 
   return out;
 }
@@ -187,6 +190,7 @@ export function filterScanByOrgAllowList(scanResult, orgNames) {
     reposScanned: uniqueRepos.size,
     teamFilter: allow,
   };
+  if (scanResult.plan) out.plan = filterPlan(scanResult.plan, (repo) => repoMatchesAnyOrg(repo, allow));
 
   return out;
 }
