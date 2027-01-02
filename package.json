@@ -1,6 +1,6 @@
 {
   "name": "github-digest-agent",
-  "version": "3.2.0",
+  "version": "3.5.0",
   "description": "AI-powered GitHub digest agent with web dashboard — scans repos, generates Claude-powered summaries, emails digests, and serves a real-time dashboard.",
   "engines": {
     "node": ">=22"
@@ -13,6 +13,8 @@
     "scan:repos": "node scripts/scan-repos.mjs",
     "server": "node src/server.js",
     "dashboard": "node src/server.js",
+    "digest": "node scripts/daily-digest.mjs",
+    "build": "esbuild web/app.jsx --bundle --minify --jsx=automatic --target=es2020 --define:process.env.NODE_ENV='\"production\"' --legal-comments=none --outfile=public/app.js",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest"
@@ -23,15 +25,19 @@
     "dotenv": "^16.4.7",
     "express": "^4.22.1",
     "jsonwebtoken": "^9.0.3",
-    "node-cron": "^3.0.3",
-    "nodemailer": "^8.0.5",
+    "node-cron": "^4.6.2",
+    "nodemailer": "^11.4.1",
     "octokit": "^4.1.2",
     "ws": "^8.20.0",
     "zod": "^4.3.6"
   },
   "devDependencies": {
-    "@vitest/coverage-v8": "^4.1.4",
+    "@vitest/coverage-v8": "^5.1.2",
+    "esbuild": "^0.28.2",
+    "jsdom": "^31.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "supertest": "^7.2.2",
-    "vitest": "^4.1.4"
+    "vitest": "^5.1.2"
   }
 }

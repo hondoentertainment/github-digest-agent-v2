@@ -1,68 +1,55 @@
 import { octokit } from "../utils/github.js";
 import { getMaxItems } from "../utils/scanRules.js";
 import { mapConcurrent } from "../utils/mapConcurrent.js";
+import { createCoverage, emptyMessage } from "../utils/coverage.js";
+import { fetchAll } from "../utils/fetchAll.js";
+import { finishScan, REPO_CONCURRENCY } from "./shared.js";
 
-const CONCURRENCY = 5;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export async function scanOpenPRs(repos) {
-  const prs = [];
+  const coverage = createCoverage(repos);
   const maxItems = getMaxItems();
 
-  for (const repo of repos) {
-    if (prs.length >= maxItems) break;
+  const perRepo = await mapConcurrent(repos, async (repo) => {
+    const rows = await coverage.run("Pull requests", repo.full_name, () =>
+      fetchAll(octokit.rest.pulls.list, { owner: repo.owner.login, repo: repo.name, state: "open" })
+    );
+    return (rows ?? []).map((pr) => ({
+      repo: repo.full_name,
+      number: pr.number,
+      title: pr.title,
+      author: pr.user?.login ?? "ghost",
+      url: pr.html_url,
+      created: pr.created_at,
+      ageDays: Math.floor((Date.now() - new Date(pr.created_at).getTime()) / DAY_MS),
+      draft: pr.draft,
+      reviewers: (pr.requested_reviewers ?? []).map((u) => u.login),
+      reviewCount: null,
+      labels: pr.labels.map((l) => l.name),
+    }));
+  }, REPO_CONCURRENCY);
 
-    try {
-      const { data } = await octokit.rest.pulls.list({
-        owner: repo.owner.login,
-        repo: repo.name,
-        state: "open",
-        per_page: 20,
-      });
+  const prs = perRepo.flat().sort((a, b) => a.draft - b.draft || b.ageDays - a.ageDays);
 
-      const prDetails = await mapConcurrent(data, async (pr) => {
-        const [reviewRequests, reviews] = await Promise.all([
-          octokit.rest.pulls.listRequestedReviewers({
-            owner: repo.owner.login, repo: repo.name, pull_number: pr.number,
-          }).catch(() => ({ data: { users: [] } })),
-          octokit.rest.pulls.listReviews({
-            owner: repo.owner.login, repo: repo.name, pull_number: pr.number,
-          }).catch(() => ({ data: [] })),
-        ]);
+  // Review counts cost one request each, so fetch them only for the PRs that are shown.
+  await mapConcurrent(prs.slice(0, maxItems), async (pr) => {
+    const [owner, repo] = pr.repo.split("/");
+    const reviews = await coverage.run("Reviews", pr.repo, () =>
+      fetchAll(octokit.rest.pulls.listReviews, { owner, repo, pull_number: pr.number })
+    );
+    pr.reviewCount = reviews ? reviews.length : null;
+  }, REPO_CONCURRENCY);
 
-        const ageMs = Date.now() - new Date(pr.created_at).getTime();
-        return {
-          repo: repo.full_name,
-          number: pr.number,
-          title: pr.title,
-          author: pr.user.login,
-          url: pr.html_url,
-          created: pr.created_at,
-          ageDays: Math.floor(ageMs / (1000 * 60 * 60 * 24)),
-          draft: pr.draft,
-          reviewers: reviewRequests.data.users?.map((u) => u.login) || [],
-          reviewCount: reviews.data.length,
-          mergeable: pr.mergeable_state,
-          labels: pr.labels.map((l) => l.name),
-        };
-      }, CONCURRENCY);
-
-      prs.push(...prDetails);
-    } catch (err) {
-      if (err.status !== 403 && err.status !== 404) {
-        console.warn(`Failed to scan PRs for ${repo.full_name}:`, err.message);
-      }
-    }
-  }
-
-  prs.sort((a, b) => b.ageDays - a.ageDays);
-
-  return {
+  const report = coverage.report();
+  return finishScan({
     category: "Open PRs Needing Review",
     emoji: "🔀",
-    count: prs.length,
-    items: prs.slice(0, maxItems),
-    summary: prs.length
-      ? prs.map((p) => `• **${p.repo}#${p.number}** — ${p.title} (by @${p.author}, ${p.ageDays}d old${p.draft ? ", draft" : ""}) ([link](${p.url}))`).join("\n")
-      : "No open PRs 🎉",
-  };
+    found: prs,
+    maxItems,
+    coverage: report,
+    line: (p) =>
+      `• **${p.repo}#${p.number}** — ${p.title} (by @${p.author}, ${p.ageDays}d old${p.draft ? ", draft" : ""}) ([link](${p.url}))`,
+    empty: emptyMessage(report, "No open PRs 🎉"),
+  });
 }

@@ -7,6 +7,7 @@ const { mockCompletion, mockSendMail } = vi.hoisted(() => ({
 
 vi.mock("../src/services/aiProvider.js", () => ({
   createCompletion: mockCompletion,
+  isProviderConfigured: vi.fn(() => true),
   getProviderName: vi.fn(() => "claude"),
 }));
 
@@ -16,51 +17,94 @@ vi.mock("nodemailer", () => ({
   },
 }));
 
-import { generateDigest } from "../src/services/summarizer.js";
+import { renderDigestEmail, digestSubject } from "../src/services/digestEmail.js";
+import { buildFixPlan } from "../src/services/fixPlan.js";
+import { rankPriorities } from "../src/services/priorities.js";
+import { scheduleNotice } from "../src/services/scheduleNotice.js";
 import { generateDashboardSummary } from "../src/services/dashboardSummary.js";
 import { sendDigestEmail } from "../src/services/mailer.js";
 
-// ── Summarizer ───────────────────────────────────────────────────
+// ── Digest email ─────────────────────────────────────────────────
 
-describe("generateDigest", () => {
-  beforeEach(() => vi.clearAllMocks());
+const scan = (over = {}) => ({
+  meta: { lastRun: "2026-12-28T07:00:00Z", reposScanned: 12, totalItems: 1, plugins: [] },
+  security: { category: "Security", count: 0, items: [], summary: "No security alerts" },
+  ...over,
+});
+const summary = { source: "rules", topOfMind: "Nothing urgent.", actions: [], categoryInsights: {} };
 
-  it("returns full HTML email with AI response", async () => {
-    mockCompletion.mockResolvedValue("<div>AI-generated summary here</div>");
-
-    const scanResults = [
-      { category: "Builds", emoji: "🔴", count: 1, summary: "1 failure", items: [] },
-      { category: "PRs", emoji: "🔀", count: 0, summary: "No open PRs", items: [] },
-    ];
-
-    const result = await generateDigest(scanResults, 5);
-    expect(result).toContain("<!DOCTYPE html>");
-    expect(result).toContain("GitHub Daily Digest");
-    expect(result).toContain("AI-generated summary here");
-    expect(mockCompletion).toHaveBeenCalledOnce();
-  });
-
-  it("includes repo count and date in the email", async () => {
-    mockCompletion.mockResolvedValue("<p>Summary</p>");
-
-    const result = await generateDigest(
-      [{ category: "Test", emoji: "✅", count: 0, summary: "OK", items: [] }],
-      12
+describe("renderDigestEmail", () => {
+  it("escapes titles and summaries, and drops links that are not https", () => {
+    const html = renderDigestEmail(
+      scan({
+        issues: {
+          category: "Issues", count: 1, summary: "",
+          items: [{ repo: "a/b", number: 1, title: "<img src=x onerror=alert(1)>", isBug: true, url: "javascript:alert(1)" }],
+        },
+      }),
+      { ...summary, source: "ai", topOfMind: "<script>x</script>" }
     );
-    expect(result).toContain("12 repos scanned");
+    expect(html).not.toContain("<img src=x");
+    expect(html).not.toContain("<script>");
+    expect(html).not.toContain("javascript:");
+    expect(html).toContain("&lt;img src=x");
   });
 
-  it("returns fallback HTML when AI fails", async () => {
-    mockCompletion.mockRejectedValue(new Error("API rate limit exceeded"));
+  it("marks findings from the last day as new and says what was not checked", () => {
+    const html = renderDigestEmail(
+      scan({
+        security: {
+          category: "Security", count: 1, summary: "",
+          items: [{ repo: "a/b", title: "RCE", severity: "critical", type: "dependabot", url: "https://x", created: new Date().toISOString() }],
+          coverage: { reposTotal: 2, reposChecked: 1, checks: [], gaps: [{ check: "Dependabot alerts", reason: "token is not allowed to read this", repos: ["a/c"] }] },
+        },
+      }),
+      summary
+    );
+    expect(html).toContain(">New</strong>");
+    expect(html).toContain("What this digest could not see");
+    expect(html).toContain("a/c");
+  });
 
-    const scanResults = [
-      { category: "Builds", emoji: "🔴", count: 1, summary: "1 failure", items: [] },
-    ];
+  it("leads with the fix plan, without skipped steps, and reports progress", () => {
+    const alert = (repo, pkg) => ({ repo, type: "dependabot", severity: "high", package: pkg, fixedIn: "2.0.0", url: "https://x" });
+    const plan = buildFixPlan({ security: [alert("a/1", "<b>ws</b>"), alert("a/2", "<b>ws</b>"), alert("a/1", "zod")] }, []);
+    plan.progress = { since: "2026-12-27T07:00:00Z", cleared: 4, finished: [] };
+    const html = renderDigestEmail(scan({ plan }), summary, { "update:/zod": { tier: 1 } });
+    expect(html).toContain("Update &lt;b&gt;ws&lt;/b&gt; in 2 repos");
+    expect(html).toContain("4 findings cleared since December 27");
+    expect(html).not.toContain("Update zod");
+  });
 
-    const result = await generateDigest(scanResults, 5);
-    expect(result).toContain("<!DOCTYPE html>");
-    expect(result).toContain("Builds");
-    expect(result).toContain("1 failure");
+  it("puts the urgent facts in the subject", () => {
+    expect(digestSubject(scan())).toBe("GitHub digest: nothing urgent");
+    expect(digestSubject(scan({ security: { count: 1, items: [{ severity: "critical" }] } }))).toContain("1 critical");
+  });
+});
+
+describe("rankPriorities", () => {
+  it("puts a leaked secret above a critical alert, and failing default branches above bugs", () => {
+    const order = rankPriorities({
+      security: { items: [
+        { repo: "a/1", type: "dependabot", severity: "critical", title: "RCE" },
+        { repo: "a/2", type: "secret-scanning", severity: "critical", title: "Exposed key" },
+      ] },
+      issues: { items: [{ repo: "a/3", number: 1, title: "Bug", isBug: true }] },
+      builds: { items: [{ repo: "a/4", workflow: "CI", branch: "main", isDefaultBranch: true, conclusion: "failure" }] },
+    }).map((p) => p.repo);
+    expect(order).toEqual(["a/2", "a/1", "a/4", "a/3"]);
+  });
+});
+
+describe("scheduleNotice", () => {
+  const now = Date.parse("2026-12-28T00:00:00Z");
+  const env = { GITHUB_ACTIONS: "true", GITHUB_REPOSITORY: "me/digest" };
+  const repo = (days, extra) => [{ full_name: "me/digest", pushed_at: new Date(now - days * 864e5).toISOString(), ...extra }];
+  it("warns before GitHub's 60-day limit, only for public repos on Actions", () => {
+    expect(scheduleNotice(repo(50), env, now)).toContain("in about 10 days");
+    expect(scheduleNotice(repo(10), env, now)).toBeNull();
+    expect(scheduleNotice(repo(50, { private: true }), env, now)).toBeNull();
+    expect(scheduleNotice(repo(50), {}, now)).toBeNull();
   });
 });
 
@@ -115,7 +159,9 @@ describe("generateDashboardSummary", () => {
     };
 
     const result = await generateDashboardSummary(scanData);
-    expect(result.topOfMind).toContain("unavailable");
+    expect(result.source).toBe("rules");
+    expect(result.aiError).toBe("Connection refused");
+    expect(result.topOfMind).toContain("Nothing urgent");
     expect(result.actions).toBeInstanceOf(Array);
     expect(result.categoryInsights).toBeDefined();
   });
@@ -140,10 +186,10 @@ describe("sendDigestEmail", () => {
     expect(mockSendMail).toHaveBeenCalledOnce();
   });
 
-  it("includes date in subject line", async () => {
-    await sendDigestEmail("<div>Content</div>");
+  it("uses the given subject", async () => {
+    await sendDigestEmail("<div>Content</div>", "GitHub digest: 1 critical");
     const callArgs = mockSendMail.mock.calls[0][0];
-    expect(callArgs.subject).toContain("GitHub Digest");
+    expect(callArgs.subject).toBe("GitHub digest: 1 critical");
     expect(callArgs.html).toContain("Content");
   });
 });

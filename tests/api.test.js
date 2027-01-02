@@ -3,7 +3,7 @@ import request from "supertest";
 
 vi.mock("../src/index.js", () => ({
   runScan: vi.fn(),
-  runDigest: vi.fn(),
+  deliverDigest: vi.fn(),
 }));
 
 vi.mock("../src/services/dashboardSummary.js", () => ({
@@ -15,7 +15,7 @@ vi.mock("../src/services/dashboardSummary.js", () => ({
 }));
 
 vi.mock("../src/utils/github.js", () => ({
-  octokit: { rest: { git: { deleteRef: vi.fn() } } },
+  octokit: { rest: { git: { deleteRef: vi.fn() }, pulls: { list: vi.fn(async () => ({ data: [] })) } } },
   getRateLimitInfo: vi.fn(() => ({ limit: 5000, remaining: 4800, used: 200, reset: 0, resetAt: null })),
 }));
 
@@ -36,6 +36,12 @@ vi.mock("../src/middleware/auth.js", () => ({
   }),
   isAuthEnabled: vi.fn(() => false),
   signSessionToken: vi.fn(() => "test.jwt.token"),
+  isLocked: vi.fn(() => false),
+  isTrustedOrigin: vi.fn(() => true),
+  isDashboardPassword: vi.fn(() => false),
+  originGuard: vi.fn((req, res, next) => next()),
+  getListenHost: vi.fn(() => "127.0.0.1"),
+  LOCKED_MESSAGE: "locked",
 }));
 
 vi.mock("../src/middleware/rbac.js", () => ({
@@ -189,7 +195,7 @@ vi.mock("../src/services/aiProvider.js", () => ({
 }));
 
 import app from "../src/server.js";
-import { runScan, runDigest } from "../src/index.js";
+import { runScan, deliverDigest } from "../src/index.js";
 import { octokit } from "../src/utils/github.js";
 import { saveScan, getHistory, getScan } from "../src/utils/storage.js";
 import { setEnabledScanners } from "../src/utils/scannerConfig.js";
@@ -525,6 +531,15 @@ describe("API Routes", () => {
       expect(res.body.status).toBe("ok");
     });
 
+    it("keeps a branch that still has an open pull request", async () => {
+      octokit.rest.git.deleteRef.mockClear();
+      octokit.rest.pulls.list.mockResolvedValueOnce({ data: [{ number: 12 }] });
+      const res = await request(app).delete("/api/branches/user/repo/busy");
+      expect(res.status).toBe(409);
+      expect(res.body.message).toContain("#12");
+      expect(octokit.rest.git.deleteRef).not.toHaveBeenCalled();
+    });
+
     it("returns error on deletion failure", async () => {
       octokit.rest.git.deleteRef.mockRejectedValue({ status: 422, message: "Reference does not exist" });
       const res = await request(app).delete("/api/branches/user/repo/nonexistent");
@@ -532,11 +547,27 @@ describe("API Routes", () => {
     });
   });
 
+  // --- Fix plan ---
+
+  describe("/api/plan", () => {
+    it("serves the plan of the latest scan, and only skips steps that exist", async () => {
+      const plan = { steps: [{ id: "pat:", kind: "pat", tier: 1, clears: 1, repos: [] }], unused: [], otherRepos: [], scanned: [], grouped: 1, other: 0 };
+      runScan.mockResolvedValue({ ...mockScanResult, plan });
+      await request(app).post("/api/scan");
+      const res = await request(app).get("/api/plan");
+      expect(res.body.data.plan.steps).toHaveLength(1);
+      const missing = await request(app).post("/api/plan/skip").send({ id: "update:nope", skipped: true });
+      expect(missing.status).toBe(404);
+      expect((await request(app).post("/api/plan/skip").send({ id: "pat:" })).status).toBe(400);
+    });
+  });
+
   // --- Digest ---
 
   describe("POST /api/digest", () => {
     it("runs full digest pipeline and saves", async () => {
-      runDigest.mockResolvedValue(mockScanResult);
+      runScan.mockResolvedValue(mockScanResult);
+      deliverDigest.mockResolvedValue({ email: "sent" });
       const res = await request(app).post("/api/digest");
       expect(res.status).toBe(200);
       expect(res.body.message).toContain("Digest sent");

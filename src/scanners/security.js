@@ -1,105 +1,77 @@
 import { octokit } from "../utils/github.js";
 import { meetsThreshold, getMaxItems } from "../utils/scanRules.js";
+import { mapConcurrent } from "../utils/mapConcurrent.js";
+import { createCoverage, emptyMessage } from "../utils/coverage.js";
+import { fetchAll } from "../utils/fetchAll.js";
+import { finishScan, REPO_CONCURRENCY } from "./shared.js";
+
+const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, unknown: 3, low: 4 };
+// Code scanning grades non-security rules as error/warning/note instead of high/medium/low.
+const RULE_SEVERITY = { error: "high", warning: "medium", note: "low" };
 
 export async function scanSecurityAlerts(repos) {
-  const alerts = [];
-  const maxItems = getMaxItems();
+  const coverage = createCoverage(repos);
 
-  for (const repo of repos) {
-    if (alerts.length >= maxItems) break;
+  const perRepo = await mapConcurrent(repos, async (repo) => {
+    const params = { owner: repo.owner.login, repo: repo.name, state: "open" };
+    const [dependabot, codeScanning, secrets] = await Promise.all([
+      coverage.run("Dependabot alerts", repo.full_name, () => fetchAll(octokit.rest.dependabot.listAlertsForRepo, params)),
+      coverage.run("Code scanning", repo.full_name, () => fetchAll(octokit.rest.codeScanning.listAlertsForRepo, params)),
+      coverage.run("Secret scanning", repo.full_name, () => fetchAll(octokit.rest.secretScanning.listAlertsForRepo, params)),
+    ]);
 
-    try {
-      const { data } = await octokit.rest.dependabot.listAlertsForRepo({
-        owner: repo.owner.login,
-        repo: repo.name,
-        state: "open",
-        per_page: 20,
-      });
+    return [
+      ...(dependabot ?? []).map((a) => ({
+        repo: repo.full_name,
+        type: "dependabot",
+        severity: a.security_advisory?.severity || "unknown",
+        package: a.security_vulnerability?.package?.name || "unknown",
+        ecosystem: a.security_vulnerability?.package?.ecosystem ?? null,
+        title: a.security_advisory?.summary || "Vulnerability detected",
+        fixedIn: a.security_vulnerability?.first_patched_version?.identifier ?? null,
+        manifestPath: a.dependency?.manifest_path ?? null,
+        url: a.html_url,
+        created: a.created_at,
+      })),
+      ...(codeScanning ?? []).map((a) => ({
+        repo: repo.full_name,
+        type: "code-scanning",
+        severity: a.rule?.security_severity_level || RULE_SEVERITY[a.rule?.severity] || "unknown",
+        package: a.rule?.id || "",
+        title: a.rule?.description || "Code scanning alert",
+        url: a.html_url,
+        created: a.created_at,
+      })),
+      ...(secrets ?? []).map((a) => ({
+        repo: repo.full_name,
+        type: "secret-scanning",
+        severity: "critical",
+        package: a.secret_type_display_name || a.secret_type,
+        title: `Exposed ${a.secret_type_display_name || a.secret_type}`,
+        url: a.html_url,
+        created: a.created_at,
+      })),
+    ].filter((a) => meetsThreshold(a.severity));
+  }, REPO_CONCURRENCY);
 
-      for (const alert of data) {
-        const severity = alert.security_advisory?.severity || "unknown";
-        if (!meetsThreshold(severity)) continue;
-        alerts.push({
-          repo: repo.full_name,
-          type: "dependabot",
-          severity,
-          package: alert.security_vulnerability?.package?.name || "unknown",
-          title: alert.security_advisory?.summary || "Vulnerability detected",
-          url: alert.html_url,
-          created: alert.created_at,
-        });
-      }
-    } catch (err) {
-      if (err.status !== 403 && err.status !== 404) {
-        console.warn(`Dependabot scan failed for ${repo.full_name}:`, err.message);
-      }
-    }
-
-    try {
-      const { data } = await octokit.rest.codeScanning.listAlertsForRepo({
-        owner: repo.owner.login,
-        repo: repo.name,
-        state: "open",
-        per_page: 10,
-      });
-
-      for (const alert of data) {
-        const severity = alert.rule?.severity || "unknown";
-        if (!meetsThreshold(severity)) continue;
-        alerts.push({
-          repo: repo.full_name,
-          type: "code-scanning",
-          severity,
-          package: alert.rule?.id || "",
-          title: alert.rule?.description || "Code scanning alert",
-          url: alert.html_url,
-          created: alert.created_at,
-        });
-      }
-    } catch (err) {
-      if (err.status !== 403 && err.status !== 404) {
-        console.warn(`Code scanning failed for ${repo.full_name}:`, err.message);
-      }
-    }
-
-    try {
-      const { data } = await octokit.rest.secretScanning.listAlertsForRepo({
-        owner: repo.owner.login,
-        repo: repo.name,
-        state: "open",
-        per_page: 10,
-      });
-
-      for (const alert of data) {
-        alerts.push({
-          repo: repo.full_name,
-          type: "secret-scanning",
-          severity: "critical",
-          package: alert.secret_type_display_name || alert.secret_type,
-          title: `Exposed ${alert.secret_type_display_name || alert.secret_type}`,
-          url: alert.html_url,
-          created: alert.created_at,
-        });
-      }
-    } catch (err) {
-      if (err.status !== 403 && err.status !== 404) {
-        console.warn(`Secret scanning failed for ${repo.full_name}:`, err.message);
-      }
-    }
-  }
-
-  const severityOrder = { critical: 0, high: 1, medium: 2, low: 3, unknown: 4 };
-  alerts.sort((a, b) => (severityOrder[a.severity] ?? 4) - (severityOrder[b.severity] ?? 4));
-
-  return {
+  const rank = (a) => SEVERITY_RANK[a.severity] ?? SEVERITY_RANK.unknown;
+  const report = coverage.report();
+  const dependabotOff = report.checks.find((c) => c.label === "Dependabot alerts")?.off ?? 0;
+  return finishScan({
     category: "Security Alerts & Dependabot",
     emoji: "🛡️",
-    count: alerts.length,
-    items: alerts.slice(0, maxItems),
-    summary: alerts.length
-      ? alerts
-          .map((a) => `• **${a.repo}** [${a.severity.toUpperCase()}] ${a.title} (${a.package}, ${a.type}) ([link](${a.url}))`)
-          .join("\n")
-      : "No security alerts 🔒",
-  };
+    // Within a severity, leaked secrets come first: they are exploitable right now.
+    found: perRepo.flat().sort(
+      (a, b) => rank(a) - rank(b) || (b.type === "secret-scanning") - (a.type === "secret-scanning")
+    ),
+    maxItems: getMaxItems(),
+    coverage: report,
+    line: (a) => `• **${a.repo}** [${a.severity.toUpperCase()}] ${a.title} (${a.package}, ${a.type}) ([link](${a.url}))`,
+    empty: emptyMessage(
+      report,
+      dependabotOff
+        ? `No alerts, but Dependabot alerts are switched off on ${dependabotOff} of ${repos.length} repos ⚠️`
+        : "No security alerts 🔒"
+    ),
+  });
 }

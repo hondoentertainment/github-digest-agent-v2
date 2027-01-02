@@ -1,9 +1,8 @@
 import fs from "fs";
 import path from "path";
-import { fileURLToPath } from "url";
+import { dataPath } from "./dataDir.js";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CONFIG_FILE = path.join(__dirname, "../../data/config.json");
+const CONFIG_FILE = dataPath("config.json");
 
 const DEFAULTS = {
   staleBranchDays: parseInt(process.env.STALE_BRANCH_DAYS || "30", 10),
@@ -58,8 +57,10 @@ export function setRules(updates) {
 }
 
 export function meetsThreshold(severity) {
+  // An alert we cannot grade is still an alert: never hide it.
+  if (!(severity in SEVERITY_ORDER) || severity === "unknown") return true;
   const threshold = SEVERITY_ORDER[rules.severityThreshold] ?? 3;
-  const level = SEVERITY_ORDER[severity] ?? 4;
+  const level = SEVERITY_ORDER[severity];
   return level <= threshold;
 }
 

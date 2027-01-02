@@ -1,3 +1,4 @@
+import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 dotenv.config();
 
@@ -8,9 +9,16 @@ import { scanSecurityAlerts } from "./scanners/security.js";
 import { scanExpiredTokens } from "./scanners/tokens.js";
 import { scanOpenIssues } from "./scanners/issues.js";
 import { scanStaleBranches } from "./scanners/branches.js";
-import { generateDigest } from "./services/summarizer.js";
-import { sendDigestEmail } from "./services/mailer.js";
-import { sendNotifications } from "./services/notifier.js";
+import { generateDashboardSummary } from "./services/dashboardSummary.js";
+import { renderDigestEmail, digestSubject } from "./services/digestEmail.js";
+import { scheduleNotice } from "./services/scheduleNotice.js";
+import { sendDigestEmail, isEmailConfigured } from "./services/mailer.js";
+import { sendNotifications, getNotificationChannels } from "./services/notifier.js";
+import { buildFixPlan } from "./services/fixPlan.js";
+import { recordScan } from "./services/sharedMemory.js";
+import { getSkips } from "./utils/planSkips.js";
+import { getRules } from "./utils/scanRules.js";
+import { describeGaps } from "./utils/coverage.js";
 import { isScannerEnabled } from "./utils/scannerConfig.js";
 import { loadPlugins } from "./utils/pluginLoader.js";
 import { computeEngineeringMetrics } from "./utils/engineeringMetrics.js";
@@ -111,7 +119,13 @@ export async function runScan(options) {
     })
   );
 
-  const [builds, prs, security, tokens, issues, branches] = results;
+  // The plan needs every finding, so build it before the display cap is all that is left.
+  const plan = buildFixPlan(
+    Object.fromEntries(SCANNER_REGISTRY.map(({ key }, i) => [key, results[i].found ?? []])),
+    repos,
+    getRules()
+  );
+  const [builds, prs, security, tokens, issues, branches] = results.map(({ found: _found, ...shown }) => shown);
   const scanResults = { builds, prs, security, tokens, issues, branches };
 
   for (const pr of pluginResults) {
@@ -119,6 +133,7 @@ export async function runScan(options) {
   }
 
   const totalItems = Object.values(scanResults).reduce((sum, r) => sum + (r.count || 0), 0);
+  for (const line of describeGaps(scanResults)) console.warn(`   ⚠️ ${line}`);
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
 
   console.log(`\n📊 Total items: ${totalItems} (${elapsed}s)`);
@@ -136,32 +151,52 @@ export async function runScan(options) {
       elapsed: `${elapsed}s`,
       plugins: pluginResults.map((p) => p.key),
       engineeringMetrics,
+      scheduleNotice: scheduleNotice(repos),
     },
     ...scanResults,
+    plan,
   };
 }
 
 /**
- * Full digest pipeline: scan → Claude summary → email → notifications.
+ * Email and post a finished scan to every channel that is configured.
+ * One failing channel does not stop the others; it is reported at the end.
  */
-export async function runDigest() {
-  const result = await runScan();
-  const scanArray = [result.builds, result.prs, result.security, result.tokens, result.issues, result.branches];
+export async function deliverDigest(scan, skips = getSkips()) {
+  const channels = getNotificationChannels();
+  if (!isEmailConfigured() && !channels.slack && !channels.discord) {
+    throw new Error("Nowhere to send the digest. Set the SMTP_* and EMAIL_TO variables, or a Slack or Discord webhook.");
+  }
 
-  console.log("\n🤖 Generating digest with Claude...");
-  const emailHtml = await generateDigest(scanArray, result.meta.reposScanned);
+  const delivery = { email: "not configured" };
+  let emailError = null;
+  if (isEmailConfigured()) {
+    const summary = await generateDashboardSummary(scan);
+    try {
+      await sendDigestEmail(renderDigestEmail(scan, summary, skips), digestSubject(scan));
+      delivery.email = "sent";
+    } catch (err) {
+      emailError = err;
+      delivery.email = "failed";
+    }
+  }
 
-  console.log("📧 Sending email...");
-  await sendDigestEmail(emailHtml);
-
-  console.log("🔔 Sending notifications...");
-  await sendNotifications(result);
-
-  console.log("\n✅ Digest sent!");
-  return result;
+  Object.assign(delivery, await sendNotifications(scan));
+  if (emailError) throw new Error(`The digest email could not be sent: ${emailError.message}`);
+  if (!Object.values(delivery).includes("sent")) throw new Error("The digest could not be delivered to any channel.");
+  return delivery;
 }
 
-const isDirectRun = process.argv[1]?.endsWith("index.js");
+/** Scan, save, then deliver. Saving comes first, so a mail problem never loses the scan. */
+export async function runDigest() {
+  const scan = await runScan();
+  await recordScan(scan);
+  const delivery = await deliverDigest(scan);
+  console.log("\n✅ Digest delivered:", JSON.stringify(delivery));
+  return { scan, delivery };
+}
+
+const isDirectRun = process.argv[1] === fileURLToPath(import.meta.url);
 if (isDirectRun) {
   runDigest().catch((err) => {
     console.error("❌ Digest failed:", err);

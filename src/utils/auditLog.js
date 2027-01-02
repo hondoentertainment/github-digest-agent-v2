@@ -1,10 +1,9 @@
 import fs from "fs";
 import path from "path";
-import { fileURLToPath } from "url";
+import { dataPath } from "./dataDir.js";
 import { atomicWriteJson } from "./atomicWrite.js";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const AUDIT_FILE = path.join(__dirname, "../../data/audit.json");
+const AUDIT_FILE = dataPath("audit.json");
 const MAX_ENTRIES = 500;
 
 function ensureDir() {

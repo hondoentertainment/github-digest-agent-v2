@@ -1,15 +1,15 @@
-const attempts = new Map();
-
 const CLEANUP_INTERVAL = 5 * 60 * 1000;
 
-setInterval(() => {
-  const now = Date.now();
-  for (const [key, record] of attempts) {
-    if (now > record.resetAt) attempts.delete(key);
-  }
-}, CLEANUP_INTERVAL).unref();
-
+/** Each limiter counts on its own, so ordinary use never eats into the login allowance. */
 export function rateLimit({ windowMs = 15 * 60 * 1000, max = 10 } = {}) {
+  const attempts = new Map();
+  setInterval(() => {
+    const now = Date.now();
+    for (const [key, record] of attempts) {
+      if (now > record.resetAt) attempts.delete(key);
+    }
+  }, CLEANUP_INTERVAL).unref();
+
   return (req, res, next) => {
     const key = req.ip || req.connection?.remoteAddress || "unknown";
     const now = Date.now();
